@@ -1,0 +1,13 @@
+{
+  "title": "The Deep-Sea Fish That Shouldn't Exist",
+  "format": "short",
+  "language": "en",
+  "source_text": "PASTE YOUR RESEARCH DOCUMENT HERE. This text becomes the NotebookLM source. The more factual and detailed it is, the better the video.",
+  "video_prompt": "PASTE YOUR NOTEBOOKLM VIDEO INSTRUCTIONS HERE. Example: Cinematic, realistic visuals, dynamic camera movement, mature male narrator, fast-paced storytelling, hook in the first 3 seconds.",
+  "description": "A short documentary about ...\n\nSubscribe for more.",
+  "tags": ["deep sea", "mystery", "documentary", "ocean"],
+  "category_id": "27",
+  "playlist_id": "",
+  "made_for_kids": false,
+  "branding": true
+}
