@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     attempts INTEGER NOT NULL DEFAULT 0,
     next_check_at TEXT,
     error TEXT,
+    cloud_job_id INTEGER,
 
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -130,7 +131,7 @@ JOB_FIELDS = {
     "category_id", "playlist_id", "made_for_kids", "account_id", "notebook_id",
     "source_added", "task_id", "generation_started_at", "raw_path", "processed_path",
     "thumbnail_path", "video_info", "youtube_video_id", "youtube_url",
-    "thumbnail_uploaded", "playlist_added", "check_existing_upload", "inflight", "attempts", "next_check_at", "error",
+    "thumbnail_uploaded", "playlist_added", "check_existing_upload", "inflight", "attempts", "next_check_at", "error", "cloud_job_id",
 }
 
 
@@ -171,6 +172,9 @@ class DB:
     def init(self, settings: Settings) -> None:
         with self.conn() as c:
             c.executescript(SCHEMA)
+            cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "cloud_job_id" not in cols:
+                c.execute("ALTER TABLE jobs ADD COLUMN cloud_job_id INTEGER")
             c.execute(
                 "INSERT INTO channels(key,name,token_file,logo_path,created_at) VALUES(?,?,?,?,?) "
                 "ON CONFLICT(key) DO UPDATE SET name=excluded.name, logo_path=excluded.logo_path",
@@ -213,8 +217,8 @@ class DB:
             cur = c.execute(
                 """INSERT INTO jobs(channel_id,state,priority,topic,format,language,source_text,
                    video_prompt,branding,title,description,tags,category_id,playlist_id,
-                   made_for_kids,created_at,updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   made_for_kids,cloud_job_id,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (channel["id"], state, int(data.get("priority", 0)),
                  str(data.get("topic") or data["title"]).strip(), fmt,
                  str(data.get("language") or settings.default_language),
@@ -224,7 +228,8 @@ class DB:
                  json.dumps(tags, ensure_ascii=False),
                  str(data.get("category_id") or settings.default_category_id),
                  str(data.get("playlist_id", "")),
-                 int(bool(data.get("made_for_kids", False))), ts, ts),
+                 int(bool(data.get("made_for_kids", False))),
+                 data.get("cloud_job_id"), ts, ts),
             )
             job_id = cur.lastrowid
             c.execute(
@@ -239,6 +244,10 @@ class DB:
         if row is None:
             raise KeyError(f"job {job_id} not found")
         return row
+
+    def get_job_by_cloud_id(self, cloud_job_id: int) -> sqlite3.Row | None:
+        with self.conn() as c:
+            return c.execute("SELECT * FROM jobs WHERE cloud_job_id=?", (cloud_job_id,)).fetchone()
 
     def list_jobs(self, states: tuple[str, ...] | list[str] | None = None,
                   order: str = "priority DESC, id ASC") -> list[sqlite3.Row]:

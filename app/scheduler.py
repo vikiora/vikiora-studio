@@ -19,6 +19,7 @@ import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from . import cloud_sync
 from . import processing
 from . import states as S
 from .config import Settings
@@ -75,6 +76,7 @@ class Worker:
     def tick(self) -> None:
         self.recover_inflight()
         self.maybe_run_auto_schedule()
+        self.sync_from_cloud()
         order = [
             (S.UPLOAD_QUEUED, self.handle_upload),
             (S.PROCESSING, self.handle_processing),
@@ -94,6 +96,59 @@ class Worker:
                     log.exception("job %s: unexpected error in %s", job["id"], state)
                     self._attention(job["id"], self._resume_for(state),
                                     f"Unexpected error: {type(e).__name__}: {e}")
+                updated = self.db.get_job(job["id"])
+                if updated["cloud_job_id"] and (
+                    updated["state"] != state or updated["error"] != job["error"]
+                ):
+                    self._sync_cloud_job(updated)
+
+    # ============================================================= cloud sync
+    def sync_from_cloud(self, max_pull: int = 10) -> int:
+        if not self.s.cloud_url:
+            return 0
+        pulled = 0
+        for _ in range(max_pull):
+            remote = cloud_sync.fetch_next_job(
+                self.s.cloud_url,
+                sync_token=self.s.cloud_sync_token,
+                dashboard_password=self.s.dashboard_password,
+            )
+            if not remote:
+                break
+            cloud_id = int(remote["id"])
+            existing = self.db.get_job_by_cloud_id(cloud_id)
+            if existing is None:
+                payload = cloud_sync.cloud_job_to_local_payload(remote)
+                jid = self.db.create_job(self.s.channel_key, payload, self.s, start_now=True)
+                log.info("Cloud sync imported cloud job #%s as local job #%s", cloud_id, jid)
+                pulled += 1
+            else:
+                jid = existing["id"]
+            # Mark GENERATING on cloud immediately so /api/jobs/next advances past this job
+            cloud_sync.push_status(
+                self.s.cloud_url,
+                cloud_id,
+                S.STARTING,
+                sync_token=self.s.cloud_sync_token,
+                dashboard_password=self.s.dashboard_password,
+                cloud_state_override="GENERATING",
+            )
+            if existing is not None:
+                break
+        return pulled
+
+    def _sync_cloud_job(self, job) -> None:
+        if not self.s.cloud_url or not job["cloud_job_id"]:
+            return
+        cloud_sync.push_status(
+            self.s.cloud_url,
+            int(job["cloud_job_id"]),
+            job["state"],
+            youtube_url=job["youtube_url"],
+            error=job["error"],
+            sync_token=self.s.cloud_sync_token,
+            dashboard_password=self.s.dashboard_password,
+        )
 
     # ========================================================== auto schedule
     def maybe_run_auto_schedule(self) -> int | None:
@@ -375,7 +430,10 @@ class Worker:
             self._retry_later_or_attention(job, S.PROCESSING, str(e))
             return
         import json as _json
-        self.db.set_state(jid, S.REVIEW, "processed - waiting for your review",
+        next_state = S.UPLOAD_QUEUED if self.s.auto_upload_private else S.REVIEW
+        msg = ("processed - auto-queued for private upload"
+               if self.s.auto_upload_private else "processed - waiting for your review")
+        self.db.set_state(jid, next_state, msg,
                           processed_path=str(out), thumbnail_path=str(thumb),
                           video_info=_json.dumps(info), attempts=0, next_check_at=None, error=None)
 
@@ -464,4 +522,5 @@ class Worker:
                               attempts=0, error=None, inflight=None, next_check_at=None)
         else:
             return f"'{action}' is not possible while the job is {st}"
+        self._sync_cloud_job(self.db.get_job(job_id))
         return "ok"

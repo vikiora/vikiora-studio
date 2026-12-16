@@ -78,6 +78,9 @@ class Settings:
     gemini_model: str = "gemini-3.5-flash-lite"
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
+    cloud_url: str = ""
+    cloud_sync_token: str = ""
+    auto_upload_private: bool = False
     secrets: tuple[str, ...] = field(default=(), repr=False)
 
     # ---- derived paths ----
@@ -152,6 +155,7 @@ class Settings:
                 _str(env, "DASHBOARD_PASSWORD"),
                 _str(env, "GEMINI_API_KEY"),
                 _str(env, "OPENAI_API_KEY"),
+                _str(env, "CLOUD_SYNC_TOKEN"),
             ) if s
         )
         auto_times = tuple(
@@ -198,5 +202,8 @@ class Settings:
             gemini_model=_str(env, "GEMINI_MODEL", "gemini-3.5-flash-lite"),
             openai_api_key=_str(env, "OPENAI_API_KEY"),
             openai_model=_str(env, "OPENAI_MODEL", "gpt-4o-mini"),
+            cloud_url=_str(env, "CLOUD_URL").rstrip("/"),
+            cloud_sync_token=_str(env, "CLOUD_SYNC_TOKEN"),
+            auto_upload_private=_bool(env, "AUTO_UPLOAD_PRIVATE", False),
             secrets=secrets,
         )

@@ -316,3 +316,51 @@ def test_dashboard_password(env, tmp_path):
     c = TestClient(create_app(s2, db, w))
     assert c.get("/").status_code == 401
     assert c.get("/", auth=("admin", "pw")).status_code == 200
+
+
+def test_cloud_sync_imports_and_auto_uploads(env, monkeypatch):
+    from dataclasses import replace
+    from app import cloud_sync
+
+    s, db, nlm, yt, w = env
+    w.s = replace(s, cloud_url="https://studio.vikiora.com", auto_upload_private=True)
+
+    remote_queue = [{
+        "id": 42,
+        "topic": "Cloud Topic",
+        "title": "Cloud Short",
+        "format": "short",
+        "language": "en",
+        "source_text": "Research facts",
+        "video_prompt": "3D cinematic prompt",
+        "description": "Desc #Shorts",
+        "tags": '["science", "shorts"]',
+        "category_id": "27",
+    }]
+    pushed = []
+
+    def fake_fetch(cloud_url, sync_token="", dashboard_password="", timeout=15.0):
+        return remote_queue.pop(0) if remote_queue else None
+
+    def fake_push(cloud_url, cloud_job_id, local_state, youtube_url=None, error=None,
+                  sync_token="", dashboard_password="", timeout=15.0, cloud_state_override=None):
+        pushed.append((cloud_job_id, cloud_state_override or cloud_sync.CLOUD_STATE_MAP.get(local_state), youtube_url))
+        return True
+
+    monkeypatch.setattr(cloud_sync, "fetch_next_job", fake_fetch)
+    monkeypatch.setattr(cloud_sync, "push_status", fake_push)
+
+    for _ in range(8):
+        j = db.get_job_by_cloud_id(42)
+        if j is not None:
+            make_due(db, j["id"])
+        w.tick()
+        j = db.get_job_by_cloud_id(42)
+        if j is not None and j["state"] == S.UPLOADED:
+            break
+
+    j = db.get_job_by_cloud_id(42)
+    assert j is not None
+    assert j["state"] == S.UPLOADED
+    assert len(yt.uploads) == 1
+    assert any(c_id == 42 and st == "UPLOADED" and url for c_id, st, url in pushed)
