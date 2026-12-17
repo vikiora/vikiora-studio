@@ -65,6 +65,13 @@ class FakeNLM:
         shutil.copy(self.src, out)
         return out
 
+    def check_login(self, profile):
+        self.calls.append(("check_login", profile)); self._maybe_fail("check_login")
+
+    def login_interactive(self, profile):
+        self.calls.append(("login", profile))
+        return 0
+
 
 class FakeYT:
     def __init__(self):
@@ -137,7 +144,7 @@ def test_full_happy_path_private_upload(env):
     info = json.loads(j["video_info"])
     assert (info["width"], info["height"]) == (1080, 1920)           # aspect preserved
     assert 4.5 < info["duration"] < 5.6                                # 6s minus 1s trim
-    assert Path(j["thumbnail_path"]).is_file()
+    assert j["thumbnail_path"] is None                                 # shorts skip thumbnails
     assert Path(j["raw_path"]).is_file() and j["raw_path"] != j["processed_path"]  # original kept
     w.tick()                                   # nothing happens without approval
     assert db.get_job(jid)["state"] == S.REVIEW
@@ -145,7 +152,7 @@ def test_full_happy_path_private_upload(env):
     w.tick()
     j = db.get_job(jid)
     assert j["state"] == S.UPLOADED and j["youtube_video_id"] == "VID123"
-    assert len(yt.uploads) == 1 and yt.thumbs and yt.playlists == [("VID123", "PL1")]
+    assert len(yt.uploads) == 1 and not yt.thumbs and yt.playlists == [("VID123", "PL1")]
     body = yt.uploads[0][1]
     assert body["status"]["privacyStatus"] == "private"
     assert body["snippet"]["title"] == "Test Short" and body["snippet"]["categoryId"] == "27"
@@ -364,3 +371,105 @@ def test_cloud_sync_imports_and_auto_uploads(env, monkeypatch):
     assert j["state"] == S.UPLOADED
     assert len(yt.uploads) == 1
     assert any(c_id == 42 and st == "UPLOADED" and url for c_id, st, url in pushed)
+
+
+def test_remove_watermark_preserves_resolution(tmp_path):
+    from app.processing import process_video
+
+    for w, h in ((1080, 1920), (1920, 1080)):
+        src = tmp_path / f"src_{w}x{h}.mp4"
+        dst = tmp_path / f"dst_{w}x{h}.mp4"
+        make_video(src, w=w, h=h, secs=2)
+        info = process_video(ffmpeg="ffmpeg", ffprobe="ffprobe", src=src, dst=dst,
+                             remove_watermark=True)
+        assert (info["width"], info["height"]) == (w, h)
+
+
+def test_reprocess_clears_youtube_and_reuploads(env):
+    s, db, nlm, yt, w = env
+    jid = db.create_job("vikiora", JOB, s, start_now=True)
+    raw = s.incoming_dir / "raw_reproc.mp4"
+    make_video(raw, secs=3)
+    db.set_state(jid, S.UPLOADED, "uploaded", raw_path=str(raw), processed_path=str(raw),
+                 youtube_video_id="OLD_VID", youtube_url="https://www.youtube.com/watch?v=OLD_VID")
+    assert w.apply_action(jid, "reprocess") == "ok"
+    j = db.get_job(jid)
+    assert j["state"] == S.PROCESSING
+    assert j["youtube_video_id"] is None and j["youtube_url"] is None
+    w.tick()  # processes -> REVIEW
+    assert db.get_job(jid)["state"] == S.REVIEW
+    assert w.apply_action(jid, "approve_upload") == "ok"
+    w.tick()  # uploads new video
+    assert db.get_job(jid)["state"] == S.UPLOADED
+    assert db.get_job(jid)["youtube_video_id"] == "VID123"
+
+
+def test_login_recovery_and_transient_check(env):
+    from fastapi.testclient import TestClient
+    from app.web import create_app
+
+    s, db, nlm, yt, w = env
+    jid = db.create_job("vikiora", JOB, s, start_now=True)
+    # 1. Transient NLMNeedsLogin when check_login succeeds -> retries, does NOT lock out account
+    nlm.fail_next["create"] = NLMNeedsLogin("cookies hiccup")
+    w.tick()
+    assert db.get_job(jid)["state"] == S.STARTING
+    assert db.get_account(db.get_job(jid)["account_id"])["login_status"] != "login_required"
+
+    # 2. Genuine NLMNeedsLogin when check_login also fails -> pauses job & locks out account
+    make_due(db, jid)
+    nlm.fail_next["create"] = NLMNeedsLogin("not logged in")
+    nlm.fail_next["check_login"] = NLMNeedsLogin("not logged in")
+    w.tick()
+    j = db.get_job(jid)
+    assert j["state"] == S.NEEDS_ATTENTION
+    assert db.get_account(j["account_id"])["login_status"] == "login_required"
+
+    # 3. mark_account_logged_in restores account and resumes paused job
+    assert w.mark_account_logged_in(j["account_id"]) == 1
+    assert db.get_account(j["account_id"])["login_status"] == "ok"
+    assert db.get_job(jid)["state"] == S.STARTING
+
+    # 4. Dashboard Re-login endpoint redirects cleanly
+    c = TestClient(create_app(s, db, w))
+    r = c.post(f"/accounts/{j['account_id']}/login", data={"next": "/"}, follow_redirects=False)
+    assert r.status_code == 303
+    assert "login_started=short" in r.headers["location"]
+
+
+def test_vikiora_shorts_folders_raw_direct_and_ready(tmp_path):
+    from dataclasses import replace
+
+    shorts_dir = tmp_path / "vikiora-shorts"
+    s = Settings.from_env({
+        "DATA_DIR": str(tmp_path / "data"),
+        "SHORTS_DIR": str(shorts_dir),
+        "TRIM_END_SECONDS": "1",
+        "AUTO_UPLOAD_PRIVATE": "true",
+        "ACCOUNT_1_NAME": "short", "ACCOUNT_1_PROFILE": "p_short", "ACCOUNT_1_FORMATS": "short",
+    })
+    s.ensure_dirs()
+    assert s.shorts_raw_dir.is_dir() and s.shorts_direct_dir.is_dir()
+    assert s.shorts_ready_dir.is_dir() and s.shorts_uploaded_dir.is_dir()
+
+    db = DB(s.db_path)
+    db.init(s)
+    yt = FakeYT()
+    w = Worker(s, db, FakeNLM(tmp_path / "unused.mp4"), lambda ch: yt)
+
+    # Drop one video in raw/, one in direct/, one in ready-to-upload/
+    make_video(s.shorts_raw_dir / "Raw-Jellyfish.mp4", secs=3)
+    make_video(s.shorts_direct_dir / "Direct-Swift.mp4", secs=2)
+    make_video(s.shorts_ready_dir / "Ready-Octopus.mp4", secs=2)
+
+    for _ in range(4):
+        w.tick()
+
+    uploaded_files = {p.name for p in s.shorts_uploaded_dir.iterdir()}
+    assert len(yt.uploads) == 3
+    assert "Direct-Swift.mp4" in uploaded_files
+    assert "Ready-Octopus.mp4" in uploaded_files
+    assert any("Raw-Jellyfish" in n for n in uploaded_files)
+    assert list(s.shorts_raw_dir.iterdir()) == []
+    assert list(s.shorts_direct_dir.iterdir()) == []
+    assert list(s.shorts_ready_dir.iterdir()) == []

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import secrets
 from pathlib import Path
 
@@ -49,7 +50,7 @@ def page(title: str, body: str, refresh: bool = False) -> HTMLResponse:
     return HTMLResponse(f"""<!doctype html><html><head><meta charset="utf-8">{meta}
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)}</title>
 <style>{CSS}</style></head><body>
-<header><b>VIKIORA Studio</b><a href="/">Dashboard</a><a href="/jobs/new">+ New job</a></header>
+<header><b>VIKIORA Studio</b><a href="/">Dashboard</a><a href="/jobs/new">+ New job</a><a href="/upload">Upload Video</a></header>
 <main>{body}</main></body></html>""")
 
 
@@ -69,7 +70,7 @@ def create_app(settings: Settings, db: DB, worker: Worker) -> FastAPI:
 
     # ------------------------------------------------------------- dashboard
     @app.get("/", dependencies=dep, response_class=HTMLResponse)
-    def home():
+    def home(login_started: str = ""):
         counts = db.counts_by_state()
         stats = "".join(
             f'<div class="stat"><b>{counts.get(st, 0)}</b>{st.replace("_", " ").title()}</div>'
@@ -91,25 +92,84 @@ def create_app(settings: Settings, db: DB, worker: Worker) -> FastAPI:
 
         acc_rows = ""
         for a in db.accounts():
+            running = worker.is_login_running(a["id"])
+            btn_cls = "red" if a["login_status"] == "login_required" else "grey"
+            btn_lbl = "Logging in..." if running else "Re-login"
+            dis = "disabled" if running else ""
+            login_btn = (f'<form method="post" action="/accounts/{a["id"]}/login" style="margin:0">'
+                         f'<button class="{btn_cls}" {dis}>{btn_lbl}</button></form>')
             acc_rows += (
                 f'<tr><td>{esc(a["name"])}</td><td>{esc(a["formats"])}</td>'
                 f'<td>{db.usage_today(a["id"])} / {a["daily_limit"]}</td>'
                 f'<td>{esc(a["login_status"])}</td><td>{"yes" if a["active"] else "no"}</td>'
-                f'<td>{esc(a["cooldown_until"] or "")}</td><td>{esc(a["last_error"] or "")}</td></tr>')
+                f'<td>{esc(a["cooldown_until"] or "")}</td><td>{esc(a["last_error"] or "")}</td>'
+                f'<td>{login_btn}</td></tr>')
         jobs_rows = ""
         for j in db.list_jobs(order="id DESC")[:60]:
             jobs_rows += (
                 f'<tr><td><a href="/jobs/{j["id"]}">#{j["id"]}</a></td><td>{esc(j["title"])}</td>'
                 f'<td>{esc(j["format"])}</td><td><span class="pill {j["state"]}">{j["state"]}</span></td>'
                 f'<td>{esc(j["updated_at"])}</td></tr>')
+        banner = (f'<div class="warn">Browser login window opened for <b>{esc(login_started)}</b>. '
+                  'Complete Google sign-in in that window — paused jobs will resume automatically.</div>'
+                  if login_started else "")
         body = (
-            f'<div class="stats">{stats}</div><br>{att_html}{rev_html}'
+            f'{banner}<div class="stats">{stats}</div><br>{att_html}{rev_html}'
             f'<div class="card"><h2>NotebookLM accounts (today)</h2><table><tr><th>Account</th><th>Formats</th>'
-            f'<th>Used / limit</th><th>Login</th><th>Active</th><th>Cooldown until</th><th>Last error</th></tr>'
-            f'{acc_rows}</table></div>'
+            f'<th>Used / limit</th><th>Login</th><th>Active</th><th>Cooldown until</th><th>Last error</th>'
+            f'<th>Action</th></tr>{acc_rows}</table></div>'
             f'<div class="card"><h2>Jobs</h2><table><tr><th>ID</th><th>Title</th><th>Format</th>'
             f'<th>State</th><th>Updated</th></tr>{jobs_rows}</table></div>')
         return page("Dashboard", body, refresh=True)
+
+    # ----------------------------------------------------------- upload video
+    @app.get("/upload", dependencies=dep, response_class=HTMLResponse)
+    def upload_form(saved: str = ""):
+        banner = (f'<div class="warn">Saved <b>{esc(saved)}</b>. The worker will process &amp; queue it within ~{settings.poll_interval}s.</div>'
+                  if saved else "")
+        shorts_info = esc(str(settings.shorts_dir or "disabled"))
+        body = f"""{banner}<div class="card"><h2>Upload a local video</h2>
+<small>Drops directly into <code>{shorts_info}</code> (no cloud storage).</small>
+<form method="post" action="/upload" enctype="multipart/form-data">
+<label>Mode</label>
+<select name="mode">
+  <option value="raw">NotebookLM Raw (edit: trim + remove watermark + VIKIORA logo → ready-to-upload → Private)</option>
+  <option value="direct">NotebookLM Direct (no edit → Private upload)</option>
+  <option value="ready">Already Edited (AI title/description/tags → Private upload)</option>
+</select>
+<label>Topic / Title hint (optional — uses filename if blank)</label>
+<input name="topic" placeholder="e.g. Why This Jellyfish Will Never Die">
+<label>Video file (.mp4)</label>
+<input type="file" name="file" accept="video/mp4,.mp4" required>
+<br><br><button>Upload &amp; queue</button></form></div>"""
+        return page("Upload Video", body)
+
+    @app.post("/upload", dependencies=dep)
+    async def upload_save(mode: str = Form("raw"), topic: str = Form(""),
+                          file: UploadFile = File(...)):
+        if not settings.shorts_dir:
+            raise HTTPException(400, "SHORTS_DIR is disabled in .env")
+        settings.ensure_dirs()
+        target_dir = {
+            "raw": settings.shorts_raw_dir,
+            "direct": settings.shorts_direct_dir,
+            "ready": settings.shorts_ready_dir,
+        }.get(mode)
+        if target_dir is None:
+            raise HTTPException(400, "invalid mode")
+        orig = Path(file.filename or "video.mp4")
+        stem = re.sub(r"[^A-Za-z0-9 _-]+", "", topic.strip() or orig.stem).strip().replace(" ", "-")[:80] or "video"
+        dest = target_dir / f"{stem}.mp4"
+        n = 1
+        while dest.exists():
+            dest = target_dir / f"{stem}-{n}.mp4"
+            n += 1
+        tmp = target_dir / f".{dest.name}.part"
+        with tmp.open("wb") as out:
+            while chunk := await file.read(1024 * 1024):
+                out.write(chunk)
+        tmp.replace(dest)
+        return RedirectResponse(f"/upload?saved={dest.parent.name}/{dest.name}", status_code=303)
 
     # ---------------------------------------------------------------- new job
     @app.get("/jobs/new", dependencies=dep, response_class=HTMLResponse)
@@ -151,19 +211,29 @@ def create_app(settings: Settings, db: DB, worker: Worker) -> FastAPI:
 
     # ------------------------------------------------------------- job detail
     @app.get("/jobs/{job_id}", dependencies=dep, response_class=HTMLResponse)
-    def detail(job_id: int):
+    def detail(job_id: int, login_started: str = ""):
         try:
             j = db.get_job(job_id)
         except KeyError:
             raise HTTPException(404, "no such job")
         st = j["state"]
-        parts = [f'<div class="card"><h2>#{j["id"]} {esc(j["title"])} '
-                 f'<span class="pill {st}">{st}</span></h2>'
-                 f'<small>{esc(j["format"])} · {esc(j["language"])} · '
-                 f'notebook {esc(j["notebook_id"] or "-")} · task {esc(j["task_id"] or "-")}</small></div>']
+        parts = []
+        if login_started:
+            parts.append(f'<div class="warn">Browser login window opened for <b>{esc(login_started)}</b>. '
+                         'Complete Google sign-in there — this job will resume automatically.</div>')
+        parts.append(f'<div class="card"><h2>#{j["id"]} {esc(j["title"])} '
+                     f'<span class="pill {st}">{st}</span></h2>'
+                     f'<small>{esc(j["format"])} · {esc(j["language"])} · '
+                     f'notebook {esc(j["notebook_id"] or "-")} · task {esc(j["task_id"] or "-")}</small></div>')
         if st == S.NEEDS_ATTENTION:
+            relogin_html = ""
+            if j["account_id"] and "login" in (j["error"] or "").lower():
+                relogin_html = (f'<form method="post" action="/accounts/{j["account_id"]}/login" '
+                                f'style="margin-bottom:12px"><input type="hidden" name="next" value="/jobs/{job_id}">'
+                                '<button>Re-login in browser &amp; auto-resume</button></form>')
             parts.append(f'<div class="err"><b>Needs you:</b> {esc(j["error"])}</div>'
-                         f'<div class="card"><h2>Resume</h2><form method="post" action="/jobs/{job_id}/action">'
+                         f'<div class="card"><h2>Resume</h2>{relogin_html}'
+                         f'<form method="post" action="/jobs/{job_id}/action">'
                          '<input type="hidden" name="action" value="retry">'
                          '<label>Notebook ID (only if you found one in NotebookLM)</label><input name="notebook_id">'
                          '<label><input type="checkbox" name="source_added" value="1" style="width:auto"> '
@@ -186,6 +256,9 @@ def create_app(settings: Settings, db: DB, worker: Worker) -> FastAPI:
             actions.append(("approve_draft", "Approve & start", ""))
         if st == S.REVIEW:
             actions.append(("approve_upload", "Approve - upload as PRIVATE", ""))
+        if st in (S.REVIEW, S.UPLOAD_QUEUED, S.UPLOADED) and j["raw_path"]:
+            lbl = "Re-process & re-upload" if st == S.UPLOADED else "Re-process video"
+            actions.append(("reprocess", lbl, "grey"))
         if st in (S.REVIEW, S.DRAFT, S.QUEUED):
             actions.append(("reject", "Reject", "red"))
         if actions:
@@ -213,6 +286,17 @@ def create_app(settings: Settings, db: DB, worker: Worker) -> FastAPI:
                      for e in db.events(job_id))
         parts.append(f'<div class="card"><h2>History</h2><table>{ev}</table></div>')
         return page(f"Job {job_id}", "".join(parts))
+
+    @app.post("/accounts/{account_id}/login", dependencies=dep)
+    def account_login(account_id: int, next: str = Form("/")):
+        try:
+            acct = db.get_account(account_id)
+        except KeyError:
+            raise HTTPException(404, "no such account")
+        worker.start_interactive_login(account_id)
+        target = next if next.startswith("/") else "/"
+        sep = "&" if "?" in target else "?"
+        return RedirectResponse(f"{target}{sep}login_started={acct['name']}", status_code=303)
 
     @app.post("/jobs/{job_id}/action", dependencies=dep)
     def action(job_id: int, action: str = Form(...), notebook_id: str = Form(""),

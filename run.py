@@ -81,10 +81,17 @@ def cmd_doctor(a):
 
 
 def cmd_nlm_login(a):
-    s, db, nlm, _ = context()
+    s, db, nlm, worker = context()
     acct = find_account(db, a.account)
     print(f"A browser window will open. Sign in with the Google account for '{acct['name']}'.")
     code = nlm.login_interactive(acct["profile"])
+    if code == 0:
+        try:
+            nlm.check_login(acct["profile"])
+            resumed = worker.mark_account_logged_in(acct["id"])
+            print(f"Login verified. Resumed {resumed} paused job(s).")
+        except NLMError as e:
+            print(f"Warning: login check failed: {e}")
     sys.exit(code)
 
 

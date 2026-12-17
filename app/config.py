@@ -55,6 +55,7 @@ class Settings:
     generation_alert_hours: float
     max_attempts: int
     trim_end_seconds: float
+    remove_watermark: bool
     logo_path: str
     logo_position: str
     logo_width_fraction: float
@@ -81,6 +82,7 @@ class Settings:
     cloud_url: str = ""
     cloud_sync_token: str = ""
     auto_upload_private: bool = False
+    shorts_dir: Path | None = None
     secrets: tuple[str, ...] = field(default=(), repr=False)
 
     # ---- derived paths ----
@@ -112,10 +114,30 @@ class Settings:
     def tokens_dir(self) -> Path:
         return self.data_dir / "tokens"
 
+    @property
+    def shorts_raw_dir(self) -> Path | None:
+        return self.shorts_dir / "raw" if self.shorts_dir else None
+
+    @property
+    def shorts_direct_dir(self) -> Path | None:
+        return self.shorts_dir / "direct" if self.shorts_dir else None
+
+    @property
+    def shorts_ready_dir(self) -> Path | None:
+        return self.shorts_dir / "ready-to-upload" if self.shorts_dir else None
+
+    @property
+    def shorts_uploaded_dir(self) -> Path | None:
+        return self.shorts_dir / "uploaded" if self.shorts_dir else None
+
     def ensure_dirs(self) -> None:
         for d in (self.data_dir, self.incoming_dir, self.processed_dir,
                   self.thumbs_dir, self.work_dir, self.logs_dir, self.tokens_dir):
             d.mkdir(parents=True, exist_ok=True)
+        for d in (self.shorts_raw_dir, self.shorts_direct_dir,
+                  self.shorts_ready_dir, self.shorts_uploaded_dir):
+            if d is not None:
+                d.mkdir(parents=True, exist_ok=True)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -124,6 +146,18 @@ class Settings:
         data_dir = Path(_str(env, "DATA_DIR", "./storage"))
         if not data_dir.is_absolute():
             data_dir = (BASE_DIR / data_dir).resolve()
+
+        logo_raw = _str(env, "LOGO_PATH")
+        if logo_raw and not Path(logo_raw).is_absolute():
+            logo_raw = str((BASE_DIR / logo_raw).resolve())
+
+        shorts_raw = _str(env, "SHORTS_DIR", "../vikiora-shorts")
+        if shorts_raw.lower() in ("none", "off", "false", "-"):
+            shorts_dir = None
+        else:
+            shorts_dir = Path(shorts_raw)
+            if not shorts_dir.is_absolute():
+                shorts_dir = (BASE_DIR / shorts_dir).resolve()
 
         accounts: list[AccountCfg] = []
         for i in range(1, 10):
@@ -179,7 +213,8 @@ class Settings:
             generation_alert_hours=_float(env, "GENERATION_ALERT_HOURS", 3.0),
             max_attempts=max(1, _int(env, "MAX_ATTEMPTS", 3)),
             trim_end_seconds=max(0.0, _float(env, "TRIM_END_SECONDS", 0.0)),
-            logo_path=_str(env, "LOGO_PATH"),
+            remove_watermark=_bool(env, "REMOVE_WATERMARK", True),
+            logo_path=logo_raw,
             logo_position=_str(env, "LOGO_POSITION", "top-left").lower(),
             logo_width_fraction=_float(env, "LOGO_WIDTH_FRACTION", 0.12),
             logo_opacity=_float(env, "LOGO_OPACITY", 0.9),
@@ -205,5 +240,6 @@ class Settings:
             cloud_url=_str(env, "CLOUD_URL").rstrip("/"),
             cloud_sync_token=_str(env, "CLOUD_SYNC_TOKEN"),
             auto_upload_private=_bool(env, "AUTO_UPLOAD_PRIVATE", False),
+            shorts_dir=shorts_dir,
             secrets=secrets,
         )

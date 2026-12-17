@@ -62,14 +62,34 @@ def _logo_xy(position: str, margin_expr: str) -> tuple[str, str]:
     }.get(position, (m, m))
 
 
+def _watermark_delogo_filter(width: int, height: int) -> str:
+    """Return an FFmpeg delogo filter covering the bottom-right NotebookLM watermark."""
+    if width < height:  # vertical (9:16 Shorts)
+        x = int(width * 0.70)
+        y = int(height * 0.95)
+        w = int(width * 0.28)
+        h = int(height * 0.042)
+    else:               # landscape / square (16:9)
+        x = int(width * 0.82)
+        y = int(height * 0.92)
+        w = int(width * 0.16)
+        h = int(height * 0.065)
+    x = max(1, min(x, width - 6))
+    y = max(1, min(y, height - 6))
+    w = max(4, min(w, width - x - 2))
+    h = max(4, min(h, height - y - 2))
+    return f"delogo=x={x}:y={y}:w={w}:h={h}"
+
+
 def process_video(
     *, ffmpeg: str, ffprobe: str, src: Path, dst: Path,
-    trim_end_seconds: float = 0.0, logo_path: str = "", logo_position: str = "top-left",
+    trim_end_seconds: float = 0.0, remove_watermark: bool = False,
+    logo_path: str = "", logo_position: str = "top-left",
     logo_width_fraction: float = 0.12, logo_opacity: float = 0.9,
     logo_margin_fraction: float = 0.04,
 ) -> dict:
-    """Trim the end and/or overlay the logo. The original file is never modified.
-    Resolution and aspect ratio are kept exactly as downloaded."""
+    """Trim the end, remove corner watermark, and/or overlay the logo.
+    The original file is never modified. Resolution and aspect ratio are kept."""
     info = probe(ffprobe, src)
     dst.parent.mkdir(parents=True, exist_ok=True)
 
@@ -81,20 +101,25 @@ def process_video(
     if logo_path and not use_logo:
         raise ProcessingError(f"logo file not found: {logo_path}")
 
-    if keep is None and not use_logo:
+    if keep is None and not use_logo and not remove_watermark:
         cmd = [ffmpeg, "-y", "-i", str(src), "-c", "copy", "-movflags", "+faststart", str(dst)]
     else:
         cmd = [ffmpeg, "-y", "-i", str(src)]
+        delogo = _watermark_delogo_filter(info["width"], info["height"]) if remove_watermark else ""
         if use_logo:
             cmd += ["-i", logo_path]
             logo_w = max(16, int(info["width"] * logo_width_fraction))
             margin = max(2, int(info["width"] * logo_margin_fraction))
             x, y = _logo_xy(logo_position, str(margin))
             opacity = min(1.0, max(0.05, logo_opacity))
+            base = f"[0:v]{delogo}[bg];" if delogo else ""
+            bg_ref = "[bg]" if delogo else "[0:v]"
             cmd += ["-filter_complex",
-                    f"[1:v]scale={logo_w}:-1,format=rgba,colorchannelmixer=aa={opacity}[lg];"
-                    f"[0:v][lg]overlay={x}:{y}:format=auto,format=yuv420p[v]",
+                    f"{base}[1:v]scale={logo_w}:-1,format=rgba,colorchannelmixer=aa={opacity}[lg];"
+                    f"{bg_ref}[lg]overlay={x}:{y}:format=auto,format=yuv420p[v]",
                     "-map", "[v]", "-map", "0:a?"]
+        elif delogo:
+            cmd += ["-vf", f"{delogo},format=yuv420p"]
         if keep is not None:
             cmd += ["-t", f"{keep:.3f}"]
         cmd += ["-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p",

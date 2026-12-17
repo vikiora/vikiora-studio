@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -52,6 +53,8 @@ class Worker:
         self.nlm = nlm
         self.youtube_factory = youtube_factory
         self.owner = worker_owner_id()
+        self._login_lock = threading.Lock()
+        self._login_running: set[int] = set()
 
     # ================================================================== loop
     def run_forever(self, stop: threading.Event | None = None) -> None:
@@ -77,6 +80,7 @@ class Worker:
         self.recover_inflight()
         self.maybe_run_auto_schedule()
         self.sync_from_cloud()
+        self.scan_shorts_folders()
         order = [
             (S.UPLOAD_QUEUED, self.handle_upload),
             (S.PROCESSING, self.handle_processing),
@@ -254,7 +258,74 @@ class Worker:
                 best = (key, a)
         return best[1] if best else None
 
-    # ================================================================ QUEUED
+    # ======================================================= local shorts dir
+    def _metadata_for_file(self, stem: str, fmt: str = "short") -> dict:
+        clean_title = re.sub(r"[-_]+", " ", stem).strip()[:100] or "VIKIORA Short"
+        has_ai = bool(self.s.gemini_api_key or self.s.openai_api_key)
+        if has_ai:
+            try:
+                from . import ai_generator
+                return ai_generator.generate_video_metadata(self.s, clean_title, fmt=fmt)
+            except Exception as e:
+                log.warning("AI metadata failed for '%s', using filename: %s", stem, e)
+        return {
+            "topic": clean_title,
+            "format": fmt,
+            "language": self.s.default_language,
+            "source_text": clean_title,
+            "video_prompt": clean_title,
+            "title": clean_title,
+            "description": "#Shorts" if fmt == "short" and self.s.shorts_hashtag else "",
+            "tags": [],
+            "category_id": self.s.default_category_id,
+            "playlist_id": "",
+            "made_for_kids": False,
+            "branding": True,
+        }
+
+    def scan_shorts_folders(self) -> int:
+        if not self.s.shorts_dir:
+            return 0
+        self.s.ensure_dirs()
+        import json as _json
+        imported = 0
+        folders = (
+            (self.s.shorts_raw_dir, "raw"),
+            (self.s.shorts_direct_dir, "direct"),
+            (self.s.shorts_ready_dir, "ready"),
+        )
+        for folder, mode in folders:
+            if not folder or not folder.is_dir():
+                continue
+            for p in sorted(folder.iterdir()):
+                if not p.is_file() or p.name.startswith(".") or p.suffix.lower() != ".mp4":
+                    continue
+                if self.db.get_job_by_media_path(str(p)) is not None:
+                    continue
+                try:
+                    info = processing.probe(self.s.ffprobe, p)
+                except processing.ProcessingError:
+                    continue  # file may still be copying
+                meta = self._metadata_for_file(p.stem, fmt="short")
+                jid = self.db.create_job(self.s.channel_key, meta, self.s, start_now=False)
+                if mode == "raw":
+                    self.db.set_state(
+                        jid, S.PROCESSING, f"imported from {folder.name}/{p.name}",
+                        raw_path=str(p), video_info=_json.dumps(info),
+                        attempts=0, next_check_at=None, error=None,
+                    )
+                else:
+                    next_st = S.UPLOAD_QUEUED if self.s.auto_upload_private else S.REVIEW
+                    self.db.set_state(
+                        jid, next_st, f"imported from {folder.name}/{p.name}",
+                        processed_path=str(p), video_info=_json.dumps(info),
+                        attempts=0, next_check_at=None, error=None,
+                    )
+                imported += 1
+                log.info("Shorts folder (%s): queued %s as job #%s", mode, p.name, jid)
+        return imported
+
+    # ================================================================= QUEUED
     def handle_queued(self, job) -> None:
         if self.s.daily_target and self.db.started_today() >= self.s.daily_target:
             return  # daily target reached; wait for tomorrow
@@ -310,11 +381,10 @@ class Worker:
                     next_check_at=(now() + timedelta(seconds=self.s.generation_check_interval)
                                    ).isoformat(timespec="seconds"))
         except NLMNeedsLogin as e:
-            self.db.update_account(acct["id"], login_status="login_required",
-                                   last_error=str(e)[:500], last_error_at=now_iso())
-            self._attention(jid, S.STARTING,
-                            f"Google login needed for account '{acct['name']}'. Run: "
-                            f"python run.py nlm-login {acct['name']}  then press Retry.", inflight=None)
+            self._handle_login_error(
+                self.db.get_job(jid), acct, S.STARTING,
+                f"Google login needed for account '{acct['name']}'. Click Re-login or run: "
+                f"python run.py nlm-login {acct['name']}  then press Retry.", e, inflight=None)
         except NLMLimitReached as e:
             until = tomorrow_iso()
             self.db.update_account(acct["id"], cooldown_until=until, last_error=str(e)[:500],
@@ -350,11 +420,10 @@ class Worker:
         try:
             status = self.nlm.poll(acct["profile"], job["notebook_id"], job["task_id"])
         except NLMNeedsLogin as e:
-            self.db.update_account(acct["id"], login_status="login_required",
-                                   last_error=str(e)[:500], last_error_at=now_iso())
-            self._attention(jid, S.GENERATING,
-                            f"Google login expired for '{acct['name']}' (generation continues on "
-                            f"Google's side). Run: python run.py nlm-login {acct['name']} then Retry.")
+            self._handle_login_error(
+                job, acct, S.GENERATING,
+                f"Google login expired for '{acct['name']}' (generation continues on "
+                f"Google's side). Click Re-login or run: python run.py nlm-login {acct['name']} then Retry.", e)
             return
         except NLMError as e:
             self._retry_later_or_attention(job, S.GENERATING, str(e))
@@ -395,10 +464,10 @@ class Worker:
                 self.nlm.download_video(acct["profile"], job["notebook_id"], job["task_id"], dest)
                 info = processing.probe(self.s.ffprobe, dest)
         except NLMNeedsLogin as e:
-            self.db.update_account(acct["id"], login_status="login_required", last_error=str(e)[:500])
-            self._attention(jid, S.DOWNLOADING,
-                            f"Google login needed for '{acct['name']}' to download. Run: "
-                            f"python run.py nlm-login {acct['name']} then Retry.")
+            self._handle_login_error(
+                job, acct, S.DOWNLOADING,
+                f"Google login needed for '{acct['name']}' to download. Click Re-login or run: "
+                f"python run.py nlm-login {acct['name']} then Retry.", e)
             return
         except (NLMError, processing.ProcessingError) as e:
             dest.unlink(missing_ok=True) if isinstance(e, processing.ProcessingError) else None
@@ -413,28 +482,42 @@ class Worker:
     def handle_processing(self, job) -> None:
         jid = job["id"]
         raw = Path(job["raw_path"])
-        out = self.s.processed_dir / f"job{jid}_{_slug(job['title'])}.mp4"
+        from_shorts_raw = bool(
+            self.s.shorts_raw_dir and raw.parent.resolve() == self.s.shorts_raw_dir.resolve()
+        )
+        out_dir = self.s.shorts_ready_dir if from_shorts_raw and self.s.shorts_ready_dir else self.s.processed_dir
+        out = out_dir / f"job{jid}_{_slug(job['title'])}.mp4"
         try:
             info = processing.process_video(
                 ffmpeg=self.s.ffmpeg, ffprobe=self.s.ffprobe, src=raw, dst=out,
                 trim_end_seconds=self.s.trim_end_seconds,
+                remove_watermark=self.s.remove_watermark,
                 logo_path=self.s.logo_path if job["branding"] else "",
                 logo_position=self.s.logo_position,
                 logo_width_fraction=self.s.logo_width_fraction,
                 logo_opacity=self.s.logo_opacity,
                 logo_margin_fraction=self.s.logo_margin_fraction)
-            thumb, _ = processing.make_thumbnail(ffmpeg=self.s.ffmpeg, video=out,
-                                                 duration=info["duration"],
-                                                 out_dir=self.s.thumbs_dir, stem=f"job{jid}")
+            if job["format"] == "short":
+                thumb = None
+            else:
+                thumb, _ = processing.make_thumbnail(ffmpeg=self.s.ffmpeg, video=out,
+                                                     duration=info["duration"],
+                                                     out_dir=self.s.thumbs_dir, stem=f"job{jid}")
         except processing.ProcessingError as e:
             self._retry_later_or_attention(job, S.PROCESSING, str(e))
             return
+        if from_shorts_raw:
+            archived_raw = self.s.incoming_dir / f"job{jid}_{raw.name}"
+            self.s.incoming_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(raw), str(archived_raw))
+            raw = archived_raw
         import json as _json
         next_state = S.UPLOAD_QUEUED if self.s.auto_upload_private else S.REVIEW
         msg = ("processed - auto-queued for private upload"
                if self.s.auto_upload_private else "processed - waiting for your review")
         self.db.set_state(jid, next_state, msg,
-                          processed_path=str(out), thumbnail_path=str(thumb),
+                          raw_path=str(raw), processed_path=str(out),
+                          thumbnail_path=str(thumb) if thumb else None,
                           video_info=_json.dumps(info), attempts=0, next_check_at=None, error=None)
 
     # ================================================================ UPLOAD
@@ -477,6 +560,16 @@ class Worker:
                     self.db.add_event(jid, f"not added to playlist: {str(e)[:300]}")
             self.db.set_state(jid, S.UPLOADED, f"uploaded privately: {job['youtube_url']}",
                               attempts=0, next_check_at=None, error=None, inflight=None)
+            proc = Path(job["processed_path"])
+            if self.s.shorts_uploaded_dir and proc.is_file() and proc.parent.resolve() in {
+                d.resolve() for d in (self.s.shorts_ready_dir, self.s.shorts_direct_dir) if d
+            }:
+                self.s.shorts_uploaded_dir.mkdir(parents=True, exist_ok=True)
+                dest = self.s.shorts_uploaded_dir / proc.name
+                if dest.exists():
+                    dest = self.s.shorts_uploaded_dir / f"job{jid}_{proc.name}"
+                shutil.move(str(proc), str(dest))
+                self.db.update_job(jid, processed_path=str(dest))
         except YouTubeAuthNeeded as e:
             self._attention(jid, S.UPLOAD_QUEUED, f"{e}. Then press Retry.",
                             inflight=None, check_existing_upload=1)
@@ -520,7 +613,72 @@ class Worker:
             self.db.set_state(job_id, S.QUEUED, "restarted from the beginning by you",
                               account_id=None, notebook_id=None, source_added=0, task_id=None,
                               attempts=0, error=None, inflight=None, next_check_at=None)
+        elif action == "reprocess" and st in (S.REVIEW, S.UPLOAD_QUEUED, S.UPLOADED):
+            if not job["raw_path"] or not Path(job["raw_path"]).is_file():
+                return "raw video file is missing; cannot re-process"
+            self.db.set_state(job_id, S.PROCESSING, "re-processing requested by you",
+                              youtube_video_id=None, youtube_url=None,
+                              thumbnail_uploaded=0, playlist_added=0, check_existing_upload=0,
+                              attempts=0, error=None, inflight=None, next_check_at=None)
         else:
             return f"'{action}' is not possible while the job is {st}"
         self._sync_cloud_job(self.db.get_job(job_id))
         return "ok"
+
+    def _handle_login_error(self, job, acct, resume_state: str, message: str,
+                            exc: NLMNeedsLogin, **extra_fields) -> None:
+        """Verify with check_login before locking out the account on a transient hiccup."""
+        try:
+            self.nlm.check_login(acct["profile"])
+        except NLMError:
+            self.db.update_account(acct["id"], login_status="login_required",
+                                   last_error=str(exc)[:500], last_error_at=now_iso())
+            self._attention(job["id"], resume_state, message, **extra_fields)
+            return
+        log.info("job %s: check_login succeeded for '%s'; treating as transient error",
+                 job["id"], acct["name"])
+        if extra_fields:
+            self.db.update_job(job["id"], **extra_fields)
+        self._retry_later_or_attention(self.db.get_job(job["id"]), resume_state,
+                                       f"Transient NotebookLM error: {exc}")
+
+    def mark_account_logged_in(self, account_id: int) -> int:
+        """Mark account ok and auto-resume any jobs paused for Google login."""
+        self.db.update_account(account_id, login_status="ok", last_error=None,
+                               last_success_at=now_iso())
+        resumed = 0
+        for j in self.db.list_jobs([S.NEEDS_ATTENTION]):
+            if j["account_id"] == account_id and "login" in (j["error"] or "").lower():
+                if self.apply_action(j["id"], "retry") == "ok":
+                    resumed += 1
+        return resumed
+
+    def is_login_running(self, account_id: int) -> bool:
+        with self._login_lock:
+            return account_id in self._login_running
+
+    def start_interactive_login(self, account_id: int) -> str:
+        """Launch interactive NotebookLM browser login in the background and auto-resume on success."""
+        acct = self.db.get_account(account_id)
+        with self._login_lock:
+            if account_id in self._login_running:
+                return "already_running"
+            self._login_running.add(account_id)
+
+        def _worker():
+            try:
+                self.nlm.login_interactive(acct["profile"])
+                self.nlm.check_login(acct["profile"])
+                resumed = self.mark_account_logged_in(account_id)
+                log.info("Interactive login succeeded for '%s' (resumed %d job(s))",
+                         acct["name"], resumed)
+            except Exception as e:
+                log.warning("Interactive login did not complete for '%s': %s", acct["name"], e)
+                self.db.update_account(account_id, last_error=f"Login check failed: {str(e)[:400]}",
+                                       last_error_at=now_iso())
+            finally:
+                with self._login_lock:
+                    self._login_running.discard(account_id)
+
+        threading.Thread(target=_worker, name=f"nlm-login-{acct['name']}", daemon=True).start()
+        return "started"

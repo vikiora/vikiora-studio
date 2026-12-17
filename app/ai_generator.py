@@ -43,6 +43,20 @@ CRITICAL RULES:
 """
 
 
+METADATA_SYSTEM_PROMPT = """You are the YouTube Shorts & documentary strategist for VIKIORA.
+
+Given a video topic or filename, generate high-CTR, accurate YouTube metadata.
+Return ONLY valid JSON with these exact keys (no markdown fences, no commentary):
+{
+  "title": "High-CTR curiosity-hook YouTube title (max 90 chars, no clickbait lies)",
+  "description": "Engaging 2-4 sentence YouTube description + 4-6 relevant hashtags including #Shorts for Shorts",
+  "tags": ["8 to 12 concise SEO tags without # symbol"],
+  "category_id": "One of: 27 (Education), 28 (Science & Tech), 24 (Entertainment), 22 (People & Blogs), 25 (News & Politics)",
+  "language": "en"
+}
+"""
+
+
 class AIGeneratorError(Exception):
     pass
 
@@ -120,7 +134,7 @@ def _normalize_payload(data: dict[str, Any], *, fmt: str, default_lang: str,
     }
 
 
-def _call_gemini(settings: Settings, user_msg: str) -> str:
+def _call_gemini(settings: Settings, user_msg: str, system_prompt: str = SYSTEM_PROMPT) -> str:
     if not settings.gemini_api_key:
         raise AIGeneratorError("GEMINI_API_KEY is empty in .env")
     candidates = []
@@ -129,7 +143,7 @@ def _call_gemini(settings: Settings, user_msg: str) -> str:
         if m and m not in candidates:
             candidates.append(m)
     payload = {
-        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
         "generationConfig": {
             "temperature": 0.9,
@@ -165,7 +179,7 @@ def _call_gemini(settings: Settings, user_msg: str) -> str:
     raise AIGeneratorError(f"All Gemini 3 models failed. Last error: {last_err}")
 
 
-def _call_openai(settings: Settings, user_msg: str) -> str:
+def _call_openai(settings: Settings, user_msg: str, system_prompt: str = SYSTEM_PROMPT) -> str:
     if not settings.openai_api_key:
         raise AIGeneratorError("OPENAI_API_KEY is empty in .env")
     url = "https://api.openai.com/v1/chat/completions"
@@ -175,7 +189,7 @@ def _call_openai(settings: Settings, user_msg: str) -> str:
         "temperature": 0.9,
         "response_format": {"type": "json_object"},
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_msg},
         ],
     }
@@ -219,6 +233,33 @@ def generate_short_job(
     return _normalize_payload(
         data,
         fmt=settings.auto_format,
+        default_lang=settings.default_language,
+        default_category=settings.default_category_id,
+    )
+
+
+def generate_video_metadata(settings: Settings, topic: str, fmt: str = "short") -> dict[str, Any]:
+    """Generate YouTube title, description, tags, and category_id for an existing video."""
+    clean_topic = re.sub(r"[-_]+", " ", (topic or "").strip()) or "Amazing Science Fact"
+    user_msg = (
+        f"Generate YouTube metadata for this {fmt} video on the VIKIORA channel.\n"
+        f"Topic / video title hint: {clean_topic}\n"
+        f"Language: {settings.default_language}\n"
+    )
+    provider = settings.ai_provider.lower()
+    if provider == "gemini":
+        raw = _call_gemini(settings, user_msg, system_prompt=METADATA_SYSTEM_PROMPT)
+    elif provider == "openai":
+        raw = _call_openai(settings, user_msg, system_prompt=METADATA_SYSTEM_PROMPT)
+    else:
+        raise AIGeneratorError(f"Unknown AI_PROVIDER '{settings.ai_provider}'")
+
+    data = _extract_json(raw)
+    data.setdefault("source_text", clean_topic)
+    data.setdefault("video_prompt", clean_topic)
+    return _normalize_payload(
+        data,
+        fmt=fmt,
         default_lang=settings.default_language,
         default_category=settings.default_category_id,
     )

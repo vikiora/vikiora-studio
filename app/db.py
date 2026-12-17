@@ -388,6 +388,13 @@ class DB:
             ).fetchall()
             return [r["title"] for r in rows]
 
+    def get_job_by_media_path(self, path: str):
+        with self.conn() as c:
+            return c.execute(
+                "SELECT * FROM jobs WHERE raw_path=? OR processed_path=? LIMIT 1",
+                (path, path),
+            ).fetchone()
+
 
 def worker_owner_id() -> str:
     return f"{os.uname().nodename if hasattr(os, 'uname') else os.environ.get('COMPUTERNAME', 'pc')}:{os.getpid()}"
