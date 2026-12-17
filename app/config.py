@@ -39,6 +39,7 @@ class AccountCfg:
     formats: tuple[str, ...]
     daily_limit: int
     active: bool
+    email: str = ""
 
 
 @dataclass(frozen=True)
@@ -181,6 +182,7 @@ class Settings:
                 formats=formats,
                 daily_limit=_int(env, f"ACCOUNT_{i}_DAILY_LIMIT", 3),
                 active=_bool(env, f"ACCOUNT_{i}_ACTIVE", True),
+                email=_str(env, f"ACCOUNT_{i}_EMAIL"),
             ))
 
         secrets = tuple(

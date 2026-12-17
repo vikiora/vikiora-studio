@@ -34,6 +34,13 @@ input,textarea,select{width:100%;padding:7px;border:1px solid #cfd4dc;border-rad
 textarea{min-height:110px} label{display:block;margin:10px 0 3px;font-weight:600;font-size:13px}
 button{background:#2457d6;color:#fff;border:0;padding:8px 16px;border-radius:6px;cursor:pointer;font:inherit}
 button.red{background:#c0392b}button.grey{background:#6b7280}.row{display:flex;gap:12px}.row>*{flex:1}
+a.btn{display:inline-block;background:#2457d6;color:#fff;padding:7px 14px;border-radius:6px;text-decoration:none;font-size:14px}
+a.btn.grey{background:#6b7280}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:14px}
+.acct-card{background:#fff;border-radius:10px;padding:16px 18px;box-shadow:0 1px 3px #0001;border:1px solid #e7eaf0;display:flex;flex-direction:column;justify-content:space-between;gap:10px}
+.acct-card h3{margin:0;font-size:17px;display:flex;justify-content:space-between;align-items:center}
+.acct-card .meta{font-size:13px;color:#556;line-height:1.5}
+.ok{background:#d9f2e0;color:#17612d}.login_required{background:#fde2e2;color:#8a1c1c}
 .warn{background:#fff3cd;border-left:4px solid #e0a800;padding:10px 14px;border-radius:6px;margin-bottom:12px}
 .err{background:#fde2e2;border-left:4px solid #c0392b;padding:10px 14px;border-radius:6px;margin-bottom:12px}
 video{max-width:100%;max-height:520px;border-radius:8px;background:#000}img.th{max-width:240px;border-radius:6px}
@@ -50,7 +57,7 @@ def page(title: str, body: str, refresh: bool = False) -> HTMLResponse:
     return HTMLResponse(f"""<!doctype html><html><head><meta charset="utf-8">{meta}
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)}</title>
 <style>{CSS}</style></head><body>
-<header><b>VIKIORA Studio</b><a href="/">Dashboard</a><a href="/jobs/new">+ New job</a><a href="/upload">Upload Video</a></header>
+<header><b>VIKIORA Studio</b><a href="/">Accounts</a><a href="/jobs">All Jobs</a><a href="/jobs/new">+ New job</a><a href="/upload">Upload Video</a></header>
 <main>{body}</main></body></html>""")
 
 
@@ -68,59 +75,148 @@ def create_app(settings: Settings, db: DB, worker: Worker) -> FastAPI:
 
     dep = [Depends(auth)]
 
-    # ------------------------------------------------------------- dashboard
+    # ------------------------------------------------------------- dashboard (account cards)
     @app.get("/", dependencies=dep, response_class=HTMLResponse)
     def home(login_started: str = ""):
+        accounts = db.accounts()
+        all_jobs = db.list_jobs(order="id DESC")
+        cards_html = ""
+        for a in accounts:
+            ajobs = [j for j in all_jobs if j["account_id"] == a["id"]]
+            att_cnt = sum(1 for j in ajobs if j["state"] == S.NEEDS_ATTENTION)
+            rev_cnt = sum(1 for j in ajobs if j["state"] == S.REVIEW)
+            act_cnt = sum(1 for j in ajobs if j["state"] in (S.STARTING, S.GENERATING, S.DOWNLOADING, S.PROCESSING, S.UPLOADING, S.UPLOAD_QUEUED))
+            up_cnt = sum(1 for j in ajobs if j["state"] == S.UPLOADED)
+            email_line = f'<div><b>Email:</b> {esc(a["email"])}</div>' if a["email"] else ""
+            st_cls = "login_required" if a["login_status"] == "login_required" else ("ok" if a["login_status"] == "ok" else "")
+            cards_html += (
+                f'<div class="acct-card"><div>'
+                f'<h3><span>{esc(a["name"])}</span><span class="pill {st_cls}">{esc(a["login_status"])}</span></h3>'
+                f'<div class="meta">{email_line}'
+                f'<div><b>Formats:</b> {esc(a["formats"])} &middot; <b>Profile:</b> {esc(a["profile"])}</div>'
+                f'<div><b>Today:</b> {db.usage_today(a["id"])} / {a["daily_limit"]} &middot; '
+                f'<b>Jobs:</b> {act_cnt} active, {rev_cnt} review, {att_cnt} attention, {up_cnt} uploaded</div>'
+                f'</div></div>'
+                f'<div><a class="btn" href="/accounts/{a["id"]}">Open {esc(a["name"])} &rarr;</a></div>'
+                f'</div>')
+
+        unassigned_cnt = sum(1 for j in all_jobs if j["account_id"] is None)
+        cards_html += (
+            f'<div class="acct-card"><div>'
+            f'<h3><span>All Jobs</span><span class="pill">{len(all_jobs)}</span></h3>'
+            f'<div class="meta"><div>View all Shorts &amp; Long Videos across every account.</div>'
+            f'<div><b>Unassigned / Queued:</b> {unassigned_cnt}</div></div></div>'
+            f'<div><a class="btn grey" href="/jobs">Open All Jobs &rarr;</a></div></div>'
+        )
+        banner = (f'<div class="warn">Browser login window opened for <b>{esc(login_started)}</b>. '
+                  'Complete Google sign-in in that window — paused jobs will resume automatically.</div>'
+                  if login_started else "")
+        body = f'{banner}<div class="cards">{cards_html}</div>'
+        return page("Accounts", body, refresh=True)
+
+    # --------------------------------------------------------- account detail
+    @app.get("/accounts/{account_id}", dependencies=dep, response_class=HTMLResponse)
+    def account_detail(account_id: int, login_started: str = ""):
+        try:
+            a = db.get_account(account_id)
+        except KeyError:
+            raise HTTPException(404, "no such account")
+        jobs = [j for j in db.list_jobs(order="id DESC") if j["account_id"] == account_id]
+        running = worker.is_login_running(account_id)
+        btn_cls = "red" if a["login_status"] == "login_required" else "grey"
+        btn_lbl = "Logging in..." if running else f"Re-login ({a['email'] or a['name']})"
+        dis = "disabled" if running else ""
+        first_fmt = (a["formats"].split(",")[0] or "short").strip()
+        banner = (f'<div class="warn">Browser login window opened for <b>{esc(login_started)}</b>. '
+                  'Complete Google sign-in in that window — paused jobs will resume automatically.</div>'
+                  if login_started else "")
+        email_txt = f" ({esc(a['email'])})" if a["email"] else ""
+        st_cls = "login_required" if a["login_status"] == "login_required" else ("ok" if a["login_status"] == "ok" else "")
+        header_card = (
+            f'<div class="card"><h2>{esc(a["name"])}{email_txt} '
+            f'<span class="pill {st_cls}">{esc(a["login_status"])}</span></h2>'
+            f'<small>Profile: {esc(a["profile"])} &middot; Formats: {esc(a["formats"])} &middot; '
+            f'Today: {db.usage_today(account_id)} / {a["daily_limit"]}</small><br><br>'
+            f'<form method="post" action="/accounts/{account_id}/login" style="display:inline-block;margin-right:8px">'
+            f'<input type="hidden" name="next" value="/accounts/{account_id}">'
+            f'<button class="{btn_cls}" {dis}>{btn_lbl}</button></form>'
+            f'<a class="btn" href="/jobs/new?format={esc(first_fmt)}">+ New {esc(first_fmt)} job</a>'
+            + (f'<div class="err" style="margin-top:10px">{esc(a["last_error"])}</div>' if a["last_error"] else "")
+            + "</div>"
+        )
+        att = [j for j in jobs if j["state"] == S.NEEDS_ATTENTION]
+        att_html = ""
+        if att:
+            rows = "".join(f'<tr><td><a href="/jobs/{j["id"]}">#{j["id"]} {esc(j["title"])}</a></td>'
+                           f'<td>{esc(j["error"])}</td></tr>' for j in att)
+            att_html = f'<div class="card"><h2>Needs your attention</h2><table>{rows}</table></div>'
+        rev = [j for j in jobs if j["state"] == S.REVIEW]
+        rev_html = ""
+        if rev:
+            rows = "".join(f'<tr><td><a href="/jobs/{j["id"]}">#{j["id"]} {esc(j["title"])}</a></td>'
+                           f'<td>{esc(j["format"])}</td></tr>' for j in rev)
+            rev_html = f'<div class="card"><h2>Waiting for your review</h2><table>{rows}</table></div>'
+        job_rows = "".join(
+            f'<tr><td><a href="/jobs/{j["id"]}">#{j["id"]}</a></td><td>{esc(j["title"])}</td>'
+            f'<td>{esc(j["format"])}</td><td><span class="pill {j["state"]}">{j["state"]}</span></td>'
+            f'<td>{esc(j["updated_at"])}</td></tr>' for j in jobs[:60]
+        ) or '<tr><td colspan="5"><small>No jobs for this account yet.</small></td></tr>'
+        jobs_card = (f'<div class="card"><h2>Jobs for {esc(a["name"])} ({len(jobs)})</h2>'
+                     f'<table><tr><th>ID</th><th>Title</th><th>Format</th><th>State</th><th>Updated</th></tr>'
+                     f'{job_rows}</table></div>')
+        return page(f"Account: {a['name']}", f"{banner}{header_card}{att_html}{rev_html}{jobs_card}", refresh=True)
+
+    # --------------------------------------------------------------- all jobs
+    @app.get("/jobs", dependencies=dep, response_class=HTMLResponse)
+    def all_jobs_page(account: str = ""):
         counts = db.counts_by_state()
+        accounts = db.accounts()
+        acc_map = {a["id"]: a["name"] for a in accounts}
         stats = "".join(
             f'<div class="stat"><b>{counts.get(st, 0)}</b>{st.replace("_", " ").title()}</div>'
             for st in (S.DRAFT, S.QUEUED, S.GENERATING, S.PROCESSING, S.REVIEW, S.UPLOAD_QUEUED,
                        S.UPLOADED, S.NEEDS_ATTENTION, S.FAILED))
-        attention = db.list_jobs([S.NEEDS_ATTENTION])
-        att_html = ""
-        if attention:
-            rows = "".join(
-                f'<tr><td><a href="/jobs/{j["id"]}">#{j["id"]} {esc(j["title"])}</a></td>'
-                f'<td>{esc(j["error"])}</td></tr>' for j in attention)
-            att_html = f'<div class="card"><h2>Needs your attention</h2><table>{rows}</table></div>'
-        review = db.list_jobs([S.REVIEW])
-        rev_html = ""
-        if review:
-            rows = "".join(f'<tr><td><a href="/jobs/{j["id"]}">#{j["id"]} {esc(j["title"])}</a></td>'
-                           f'<td>{esc(j["format"])}</td></tr>' for j in review)
-            rev_html = f'<div class="card"><h2>Waiting for your review</h2><table>{rows}</table></div>'
+        all_jobs = db.list_jobs(order="id DESC")
+        if account == "unassigned":
+            filtered_jobs = [j for j in all_jobs if j["account_id"] is None]
+        elif account:
+            filtered_jobs = [j for j in all_jobs if str(j["account_id"] or "") == account]
+        else:
+            filtered_jobs = all_jobs
 
-        acc_rows = ""
-        for a in db.accounts():
-            running = worker.is_login_running(a["id"])
-            btn_cls = "red" if a["login_status"] == "login_required" else "grey"
-            btn_lbl = "Logging in..." if running else "Re-login"
-            dis = "disabled" if running else ""
-            login_btn = (f'<form method="post" action="/accounts/{a["id"]}/login" style="margin:0">'
-                         f'<button class="{btn_cls}" {dis}>{btn_lbl}</button></form>')
-            acc_rows += (
-                f'<tr><td>{esc(a["name"])}</td><td>{esc(a["formats"])}</td>'
-                f'<td>{db.usage_today(a["id"])} / {a["daily_limit"]}</td>'
-                f'<td>{esc(a["login_status"])}</td><td>{"yes" if a["active"] else "no"}</td>'
-                f'<td>{esc(a["cooldown_until"] or "")}</td><td>{esc(a["last_error"] or "")}</td>'
-                f'<td>{login_btn}</td></tr>')
-        jobs_rows = ""
-        for j in db.list_jobs(order="id DESC")[:60]:
-            jobs_rows += (
-                f'<tr><td><a href="/jobs/{j["id"]}">#{j["id"]}</a></td><td>{esc(j["title"])}</td>'
-                f'<td>{esc(j["format"])}</td><td><span class="pill {j["state"]}">{j["state"]}</span></td>'
-                f'<td>{esc(j["updated_at"])}</td></tr>')
-        banner = (f'<div class="warn">Browser login window opened for <b>{esc(login_started)}</b>. '
-                  'Complete Google sign-in in that window — paused jobs will resume automatically.</div>'
-                  if login_started else "")
+        def _job_rows(items, show_fmt: bool) -> str:
+            out = ""
+            for j in items[:60]:
+                acct_lbl = acc_map.get(j["account_id"], "unassigned")
+                fmt_td = f'<td>{esc(j["format"])}</td>' if show_fmt else ""
+                out += (
+                    f'<tr><td><a href="/jobs/{j["id"]}">#{j["id"]}</a></td>'
+                    f'<td>{esc(j["title"])}</td>{fmt_td}'
+                    f'<td><span class="pill">{esc(acct_lbl)}</span></td>'
+                    f'<td><span class="pill {j["state"]}">{j["state"]}</span></td>'
+                    f'<td>{esc(j["updated_at"])}</td></tr>')
+            return out or '<tr><td colspan="6"><small>No jobs in this section.</small></td></tr>'
+
+        short_jobs = [j for j in filtered_jobs if j["format"] == "short"]
+        long_jobs = [j for j in filtered_jobs if j["format"] != "short"]
+
+        def _pill_link(val: str, label: str) -> str:
+            active = " style='background:#2457d6;color:#fff;text-decoration:none;margin-right:6px'" if account == val else " style='text-decoration:none;margin-right:6px'"
+            href = "/jobs" if not val else f"/jobs?account={val}"
+            return f'<a class="pill"{active} href="{href}">{esc(label)}</a>'
+
+        filter_bar = '<div style="margin-bottom:12px"><b>Filter by account:</b> ' + _pill_link("", "All")
+        for a in accounts:
+            filter_bar += _pill_link(str(a["id"]), f"{a['name']} ({a['formats']})")
+        filter_bar += _pill_link("unassigned", "Unassigned") + "</div>"
+
         body = (
-            f'{banner}<div class="stats">{stats}</div><br>{att_html}{rev_html}'
-            f'<div class="card"><h2>NotebookLM accounts (today)</h2><table><tr><th>Account</th><th>Formats</th>'
-            f'<th>Used / limit</th><th>Login</th><th>Active</th><th>Cooldown until</th><th>Last error</th>'
-            f'<th>Action</th></tr>{acc_rows}</table></div>'
-            f'<div class="card"><h2>Jobs</h2><table><tr><th>ID</th><th>Title</th><th>Format</th>'
-            f'<th>State</th><th>Updated</th></tr>{jobs_rows}</table></div>')
-        return page("Dashboard", body, refresh=True)
+            f'<div class="stats">{stats}</div><br>{filter_bar}'
+            f'<div class="card"><h2>Shorts ({len(short_jobs)})</h2><table><tr><th>ID</th><th>Title</th>'
+            f'<th>Account</th><th>State</th><th>Updated</th></tr>{_job_rows(short_jobs, False)}</table></div>'
+            f'<div class="card"><h2>Long Videos ({len(long_jobs)})</h2><table><tr><th>ID</th><th>Title</th>'
+            f'<th>Format</th><th>Account</th><th>State</th><th>Updated</th></tr>{_job_rows(long_jobs, True)}</table></div>')
+        return page("All Jobs", body, refresh=True)
 
     # ----------------------------------------------------------- upload video
     @app.get("/upload", dependencies=dep, response_class=HTMLResponse)
@@ -173,8 +269,10 @@ def create_app(settings: Settings, db: DB, worker: Worker) -> FastAPI:
 
     # ---------------------------------------------------------------- new job
     @app.get("/jobs/new", dependencies=dep, response_class=HTMLResponse)
-    def new_form():
-        fmt_opts = "".join(f"<option>{f}</option>" for f in VALID_FORMATS)
+    def new_form(format: str = ""):
+        fmt_opts = "".join(
+            f'<option{" selected" if f == format else ""}>{f}</option>' for f in VALID_FORMATS
+        )
         body = f"""<div class="card"><h2>New video job ({esc(settings.channel_name)})</h2>
 <form method="post" action="/jobs">
 <div class="row"><div><label>YouTube title</label><input name="title" required maxlength="100"></div>

@@ -175,6 +175,9 @@ class DB:
             cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)").fetchall()}
             if "cloud_job_id" not in cols:
                 c.execute("ALTER TABLE jobs ADD COLUMN cloud_job_id INTEGER")
+            acols = {r[1] for r in c.execute("PRAGMA table_info(accounts)").fetchall()}
+            if "email" not in acols:
+                c.execute("ALTER TABLE accounts ADD COLUMN email TEXT DEFAULT ''")
             c.execute(
                 "INSERT INTO channels(key,name,token_file,logo_path,created_at) VALUES(?,?,?,?,?) "
                 "ON CONFLICT(key) DO UPDATE SET name=excluded.name, logo_path=excluded.logo_path",
@@ -183,10 +186,11 @@ class DB:
             )
             for a in settings.accounts:
                 c.execute(
-                    "INSERT INTO accounts(name,profile,formats,daily_limit,active) VALUES(?,?,?,?,?) "
+                    "INSERT INTO accounts(name,profile,formats,daily_limit,active,email) VALUES(?,?,?,?,?,?) "
                     "ON CONFLICT(name) DO UPDATE SET profile=excluded.profile, "
-                    "formats=excluded.formats, daily_limit=excluded.daily_limit, active=excluded.active",
-                    (a.name, a.profile, ",".join(a.formats), a.daily_limit, int(a.active)),
+                    "formats=excluded.formats, daily_limit=excluded.daily_limit, active=excluded.active, "
+                    "email=excluded.email",
+                    (a.name, a.profile, ",".join(a.formats), a.daily_limit, int(a.active), a.email),
                 )
 
     # ---------------------------------------------------------------- channels

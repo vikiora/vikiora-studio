@@ -304,6 +304,10 @@ def test_dashboard_smoke(env):
     s, db, nlm, yt, w = env
     c = TestClient(create_app(s, db, w))
     assert c.get("/").status_code == 200
+    assert c.get("/jobs").status_code == 200
+    assert c.get("/accounts/1").status_code == 200
+    assert c.get("/accounts/2").status_code == 200
+    assert c.get("/upload").status_code == 200
     r = c.post("/jobs", data=dict(title="Via web", format="short", source_text="s", video_prompt="p",
                                   tags="x, y", start_now=""), follow_redirects=False)
     assert r.status_code == 303
