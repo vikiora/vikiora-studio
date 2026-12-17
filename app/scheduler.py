@@ -644,13 +644,13 @@ class Worker:
 
     def mark_account_logged_in(self, account_id: int) -> int:
         """Mark account ok and auto-resume any jobs paused for Google login."""
-        self.db.update_account(account_id, login_status="ok", last_error=None,
-                               last_success_at=now_iso())
         resumed = 0
         for j in self.db.list_jobs([S.NEEDS_ATTENTION]):
             if j["account_id"] == account_id and "login" in (j["error"] or "").lower():
                 if self.apply_action(j["id"], "retry") == "ok":
                     resumed += 1
+        self.db.update_account(account_id, login_status="ok", last_error=None,
+                               last_success_at=now_iso())
         return resumed
 
     def is_login_running(self, account_id: int) -> bool:

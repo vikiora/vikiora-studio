@@ -199,6 +199,7 @@ def test_crash_during_create_does_not_duplicate(env):
 def test_login_needed_pauses_only_that_job(env):
     s, db, nlm, yt, w = env
     nlm.fail_next["create"] = NLMNeedsLogin("not logged in")
+    nlm.fail_next["check_login"] = NLMNeedsLogin("not logged in")
     j1 = db.create_job("vikiora", JOB, s, start_now=True)
     j2 = db.create_job("vikiora", dict(JOB, title="Explainer", format="explainer"), s, start_now=True)
     w.tick()
